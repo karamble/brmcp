@@ -52,6 +52,15 @@ type Settings struct {
 	// TipWaitSecs bounds how long a call waits for the payment to complete
 	// before giving up. Nonpositive selects 180.
 	TipWaitSecs int `json:"tip_wait_secs"`
+	// TLS serves the owned listener over TLS with a self-signed P-521
+	// certificate kept beside the settings (mcpclient.cert, mcpclient.key).
+	TLS bool `json:"tls"`
+	// TLSHosts are the DNS names and IP addresses agents dial, which the
+	// certificate must cover in addition to localhost. Canonicalized on apply.
+	TLSHosts []string `json:"tls_hosts,omitempty"`
+	// RenewCert asks for a new certificate even when the current one holds.
+	// Request-only, like RecycleToken.
+	RenewCert bool `json:"renew_cert,omitempty"`
 }
 
 // storedSettings is the on-disk shape: the policy plus the token's hash. The
@@ -97,8 +106,10 @@ func (b *Bridge) Settings() Settings {
 }
 
 // ApplySettings validates, persists, and hot-applies s: enabling starts the
-// owned listener, disabling stops it, and minting a token while enabled
-// restarts it, severing streams authorized under the old one. Bots removed
+// owned listener, disabling stops it, and minting a token, switching TLS or
+// a new certificate while enabled restarts it, severing streams authorized
+// under the old one. With TLS on the certificate is checked and, when it no
+// longer holds or RenewCert asks, replaced. Bots removed
 // from the allowlist have their live sessions closed. Validation and
 // persistence failures leave the prior settings active.
 //
@@ -119,8 +130,13 @@ func (b *Bridge) ApplySettings(s Settings) (string, error) {
 		return "", err
 	}
 	s.AllowedIPs = canonicalIPs
+	if s.TLSHosts, err = parseTLSHosts(s.TLSHosts); err != nil {
+		return "", err
+	}
 	recycle := s.RecycleToken
 	s.RecycleToken = false
+	renew := s.RenewCert
+	s.RenewCert = false
 
 	b.mu.Lock()
 	minted := ""
@@ -158,12 +174,25 @@ func (b *Bridge) ApplySettings(s Settings) (string, error) {
 	}
 	var lerr error
 	if b.cfg.ListenAddr != "" && !b.closed {
+		// The certificate is written as soon as TLS is on, so it can be
+		// installed before the bridge is enabled.
+		issued := false
+		if s.TLS {
+			if _, _, issued, lerr = ensureCert(b.certPath(), b.keyPath(), s.TLSHosts, renew, b.clk.Now()); lerr != nil {
+				lerr = fmt.Errorf("TLS certificate: %w", lerr)
+			}
+		}
 		switch {
+		case lerr != nil:
+			// Never left serving plain HTTP once TLS is asked for.
+			if b.httpSrv != nil {
+				b.stopListenerLocked()
+			}
 		case s.Enabled && b.httpSrv == nil:
 			lerr = b.startListenerLocked()
 		case !s.Enabled && b.httpSrv != nil:
 			b.stopListenerLocked()
-		case s.Enabled && minted != "":
+		case s.Enabled && (minted != "" || prev.TLS != s.TLS || issued):
 			b.stopListenerLocked()
 			lerr = b.startListenerLocked()
 		}
@@ -231,6 +260,17 @@ func (b *Bridge) loadState() error {
 	}
 	b.settings.AllowedIPs = ipEntries
 	b.ipPrefixes = ipPrefixes
+	var hosts []string
+	for _, e := range b.settings.TLSHosts {
+		h, err := parseTLSHosts([]string{e})
+		if err != nil {
+			b.log.Warnf("dropping invalid tls_hosts entry %q from %s", e, b.settingsPath())
+			continue
+		}
+		hosts = append(hosts, h...)
+	}
+	b.settings.TLSHosts = hosts
+	b.settings.RenewCert = false
 	if raw, err := os.ReadFile(b.spendPath()); err == nil {
 		if err := json.Unmarshal(raw, &b.spend); err != nil {
 			return fmt.Errorf("parse %s: %w", b.spendPath(), err)

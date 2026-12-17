@@ -177,7 +177,7 @@ func helpText(be *backend, svc *directory.Service) string {
 
 I only speak MCP; connect your AI agent to browse and use the tools:
 
-1. Enable your client's Bison Relay MCP bridge (Decred Pulse: Settings > Bison Relay > AI Agent Access) and add me to the allowed bots:
+1. Enable your client's Bison Relay MCP bridge (Decred Pulse: Settings > Bison Relay > MCP) and add me to the allowed bots:
 %s
 
 2. Point your agent at the bridge endpoint (default port 8891), authorized with your bridge token:

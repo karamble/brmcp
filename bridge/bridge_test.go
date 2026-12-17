@@ -52,7 +52,7 @@ type testTimer struct {
 }
 
 func newTestClock(auto bool) *testClock {
-	return &testClock{now: time.Unix(1_800_000_000, 0), auto: auto}
+	return &testClock{now: time.Now(), auto: auto}
 }
 
 func (c *testClock) Now() time.Time {
