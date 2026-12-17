@@ -4,6 +4,7 @@ go 1.25.0
 
 require (
 	github.com/companyzero/bisonrelay v0.2.5-0.20251216165537-8b1a3b4bd3d6
+	github.com/decred/dcrd/certgen v1.2.0
 	github.com/decred/dcrd/dcrutil/v4 v4.0.3
 	github.com/decred/slog v1.2.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
@@ -34,7 +35,6 @@ require (
 	github.com/decred/dcrd/bech32 v1.1.3 // indirect
 	github.com/decred/dcrd/blockchain/stake/v5 v5.0.1 // indirect
 	github.com/decred/dcrd/blockchain/standalone/v2 v2.2.1 // indirect
-	github.com/decred/dcrd/certgen v1.2.0 // indirect
 	github.com/decred/dcrd/chaincfg v1.5.2 // indirect
 	github.com/decred/dcrd/chaincfg/chainhash v1.0.5 // indirect
 	github.com/decred/dcrd/chaincfg/v3 v3.3.0 // indirect

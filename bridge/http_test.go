@@ -5,6 +5,8 @@
 package bridge_test
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"net"
@@ -430,5 +432,177 @@ func TestStatelessSurface(t *testing.T) {
 	}
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
 		t.Fatalf("discover response carries a session id %q", sid)
+	}
+}
+
+func tlsClient(t *testing.T, pemCert string) *http.Client {
+	t.Helper()
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(pemCert)) {
+		t.Fatal("certificate PEM does not parse")
+	}
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+}
+
+func statusWith(t *testing.T, c *http.Client, url, token string) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestOwnedListenerTLS(t *testing.T) {
+	fx := newFixture(t, fixtureOpts{settings: &bridge.Settings{}})
+	dataDir := t.TempDir()
+	b, err := bridge.New(bridge.Config{
+		DataDir:    dataDir,
+		Sender:     fx.sender,
+		Payer:      fx.payer,
+		ListenAddr: "127.0.0.1:0",
+		Log:        brmcptest.Logger(t),
+		Clock:      fx.clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	fx.fab.Attach(agentUID, b.HandlePM)
+	if err := b.Start(fx.ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	token, err := b.ApplySettings(bridge.Settings{
+		Enabled: true, AllowedBots: []string{botUID}, TLS: true, TLSHosts: []string{" Pulse.Example "},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := b.CertInfo()
+	if info == nil {
+		t.Fatal("no certificate reported with TLS on")
+	}
+	if got := b.Settings().TLSHosts; len(got) != 1 || got[0] != "pulse.example" {
+		t.Fatalf("TLS hosts %v, want [pulse.example]", got)
+	}
+	client := tlsClient(t, info.PEM)
+	url := "https://" + b.ListenAddr().String() + "/mcp/" + botUID
+	if got := statusWith(t, client, url, ""); got != http.StatusUnauthorized {
+		t.Fatalf("no token over TLS: %d, want 401", got)
+	}
+	if got := statusWith(t, client, url, token); got == http.StatusUnauthorized {
+		t.Fatalf("token rejected over TLS: %d", got)
+	}
+	// Without a token the gate answers 401, so the TLS server's own 400
+	// shows the request never reached it.
+	plain := "http://" + b.ListenAddr().String() + "/mcp/" + botUID
+	if got := httpStatus(t, http.MethodPost, plain, ""); got != http.StatusBadRequest {
+		t.Fatalf("plain HTTP to the TLS listener: %d, want 400", got)
+	}
+
+	// Switching TLS off serves plain HTTP again and reports no certificate.
+	s := b.Settings()
+	s.TLS = false
+	if _, err := b.ApplySettings(s); err != nil {
+		t.Fatal(err)
+	}
+	if b.CertInfo() != nil {
+		t.Fatal("certificate reported with TLS off")
+	}
+	plain = "http://" + b.ListenAddr().String() + "/mcp/" + botUID
+	if got := httpStatus(t, http.MethodPost, plain, ""); got != http.StatusUnauthorized {
+		t.Fatalf("plain HTTP after TLS off: %d, want the gate's 401", got)
+	}
+
+	// Back on, the stored pair still holds and is served again.
+	s.TLS = true
+	if _, err := b.ApplySettings(s); err != nil {
+		t.Fatal(err)
+	}
+	again := b.CertInfo()
+	if again == nil || again.Fingerprint != info.Fingerprint {
+		t.Fatal("a holding certificate was replaced")
+	}
+	url = "https://" + b.ListenAddr().String() + "/mcp/" + botUID
+	if got := statusWith(t, client, url, token); got == http.StatusUnauthorized {
+		t.Fatalf("token rejected after TLS back on: %d", got)
+	}
+
+	// RenewCert replaces it, the listener serves the new one, and the
+	// request flag is not stored.
+	s = b.Settings()
+	s.RenewCert = true
+	if _, err := b.ApplySettings(s); err != nil {
+		t.Fatal(err)
+	}
+	renewed := b.CertInfo()
+	if renewed == nil || renewed.Fingerprint == info.Fingerprint {
+		t.Fatal("RenewCert kept the certificate")
+	}
+	url = "https://" + b.ListenAddr().String() + "/mcp/" + botUID
+	if got := statusWith(t, tlsClient(t, renewed.PEM), url, token); got == http.StatusUnauthorized {
+		t.Fatalf("token rejected after the renewal: %d", got)
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "mcpclient.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "renew_cert") {
+		t.Fatalf("renew_cert persisted: %s", raw)
+	}
+	if b.Settings().RenewCert {
+		t.Fatal("RenewCert reported after the renewal")
+	}
+}
+
+func TestTLSCertificateFailureStopsTheListener(t *testing.T) {
+	fx := newFixture(t, fixtureOpts{settings: &bridge.Settings{}})
+	dataDir := t.TempDir()
+	b, err := bridge.New(bridge.Config{
+		DataDir:    dataDir,
+		Sender:     fx.sender,
+		Payer:      fx.payer,
+		ListenAddr: "127.0.0.1:0",
+		Log:        brmcptest.Logger(t),
+		Clock:      fx.clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Start(fx.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ApplySettings(bridge.Settings{Enabled: true, AllowedBots: []string{botUID}}); err != nil {
+		t.Fatal(err)
+	}
+	addr := b.ListenAddr()
+	if addr == nil {
+		t.Fatal("plain listener not bound")
+	}
+	// A directory where the certificate goes makes the pair unwritable.
+	if err := os.Mkdir(filepath.Join(dataDir, "mcpclient.cert"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := b.Settings()
+	s.TLS = true
+	if _, err := b.ApplySettings(s); err == nil {
+		t.Fatal("TLS on without a certificate reported no error")
+	}
+	if b.ListenAddr() != nil {
+		t.Fatal("listener still up without a certificate")
+	}
+	if _, err := net.DialTimeout("tcp", addr.String(), time.Second); err == nil {
+		t.Fatal("plain listener still accepting after TLS was asked for")
 	}
 }

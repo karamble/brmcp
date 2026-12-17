@@ -8,7 +8,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -113,6 +115,14 @@ func (b *Bridge) ListenAddr() net.Addr {
 }
 
 func (b *Bridge) startListenerLocked() error {
+	var tlsCfg *tls.Config
+	if b.settings.TLS {
+		kp, _, _, err := ensureCert(b.certPath(), b.keyPath(), b.settings.TLSHosts, false, b.clk.Now())
+		if err != nil {
+			return fmt.Errorf("TLS certificate: %w", err)
+		}
+		tlsCfg = &tls.Config{Certificates: []tls.Certificate{kp}, MinVersion: tls.VersionTLS12}
+	}
 	ln, err := net.Listen("tcp", b.cfg.ListenAddr)
 	if err != nil {
 		return err
@@ -123,12 +133,23 @@ func (b *Bridge) startListenerLocked() error {
 		// round trips and approval decisions. Only the header read is
 		// bounded.
 		ReadHeaderTimeout: 15 * time.Second,
+		TLSConfig:         tlsCfg,
 	}
 	b.httpSrv = srv
 	b.lnAddr = ln.Addr()
-	b.log.Infof("listener on http://%s (streamable HTTP, bearer auth)", ln.Addr())
+	scheme := "http"
+	if tlsCfg != nil {
+		scheme = "https"
+	}
+	b.log.Infof("listener on %s://%s (streamable HTTP, bearer auth)", scheme, ln.Addr())
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var err error
+		if tlsCfg != nil {
+			err = srv.ServeTLS(ln, "", "")
+		} else {
+			err = srv.Serve(ln)
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			b.log.Errorf("listener: %v", err)
 		}
 	}()

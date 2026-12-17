@@ -99,6 +99,19 @@ severing streams authorized under the old token); with `ListenAddr` empty
 the host mounts `Handler()` and owns that lifecycle itself, and a disabled
 bridge answers 404 to everything.
 
+The owned listener speaks plain HTTP unless `tls` is on. With TLS the
+bridge serves a self-signed P-521 certificate from dcrd's `certgen`, valid
+for ten years and kept beside the settings as `mcpclient.cert` and
+`mcpclient.key`. It covers localhost, the machine's own addresses and
+every name in `tls_hosts`. The pair is replaced only when it no longer
+covers one of those names, is not P-521, has less than a year left, or
+`renew_cert` asks for it, so names it covers beyond the list (a container's
+hostname and addresses change on every recreate) never force a new one.
+`CertInfo` returns the public certificate and its SHA-256 fingerprint for
+the agent's trust store. When the certificate cannot be written the
+listener stays down rather than serving plain HTTP. TLS applies to the
+owned listener only; a host that mounts `Handler()` terminates TLS itself.
+
 ## The spending policy
 
 Persisted as `mcpclient.json` (the `Settings` type) and applied with
@@ -118,6 +131,10 @@ mints a random one.
   with `PendingPayments`/`ResolvePayment`, bounded by
   `approval_timeout_secs`); "autopay" settles under the caps unattended.
 - `tip_wait_secs` - how long a call waits for settlement confirmation.
+- `tls`, `tls_hosts` - serve the owned listener over TLS, and the DNS
+  names or IP addresses agents dial, which the certificate must cover.
+- `renew_cert` - request-only: write a new certificate even though the
+  current one holds.
 
 `SpendLog` returns the recorded payments and the rolling daily total for
 audit surfaces.
